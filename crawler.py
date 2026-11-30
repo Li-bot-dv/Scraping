@@ -1,7 +1,11 @@
 import asyncio
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 from playwright.async_api import async_playwright
@@ -298,6 +302,69 @@ async def crawl_single_url(context, semaphore, url, entry, use_ai, provider, api
     return rows
 
 
+async def _install_playwright_chromium(log_cb) -> None:
+    """Download Playwright's Chromium binary if missing."""
+    log_cb("Playwright Chromium not found. Downloading Chromium (first run only)...")
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "playwright", "install", "chromium"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        details = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"playwright install chromium failed (exit {result.returncode}): {details[-500:]}")
+
+
+async def _launch_chromium(p, headless: bool, log_cb):
+    """Launch Chromium with container-safe flags and automatic binary installation/fallback."""
+    if sys.platform.startswith("linux") and not os.environ.get("DISPLAY") and not headless:
+        log_cb("No display detected on Linux; forcing headless mode.")
+        headless = True
+
+    launch_args = ["--disable-blink-features=AutomationControlled"]
+    if sys.platform.startswith("linux"):
+        launch_args.extend(
+            [
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+            ]
+        )
+
+    launch_kwargs = {"headless": headless, "args": launch_args}
+
+    installed_now = False
+    install_err = None
+    if not Path(p.chromium.executable_path).exists():
+        try:
+            await _install_playwright_chromium(log_cb)
+            installed_now = True
+        except Exception as exc:
+            install_err = exc
+
+    try:
+        return await p.chromium.launch(**launch_kwargs)
+    except Exception as launch_err:
+        if "Executable doesn't exist" in str(launch_err) and not installed_now:
+            try:
+                await _install_playwright_chromium(log_cb)
+                return await p.chromium.launch(**launch_kwargs)
+            except Exception as exc:
+                install_err = exc
+
+        if sys.platform.startswith("linux"):
+            sys_chromium = shutil.which("chromium") or shutil.which("chromium-browser")
+            if sys_chromium:
+                log_cb(f"Falling back to system Chromium at {sys_chromium}...")
+                return await p.chromium.launch(**launch_kwargs, executable_path=sys_chromium)
+
+        if install_err is not None:
+            raise RuntimeError(f"{launch_err} (Chromium auto-install also failed: {install_err})") from launch_err
+        raise
+
+
 async def run_selected_sitemaps(
     selected_entries: list[dict],
     concurrency: int = 3,
@@ -312,10 +379,7 @@ async def run_selected_sitemaps(
     semaphore = asyncio.Semaphore(concurrency)
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(
-            headless=headless,
-            args=["--disable-blink-features=AutomationControlled"],
-        )
+        browser = await _launch_chromium(p, headless, log_cb)
         context = await browser.new_context(
             user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
             viewport={"width": 1366, "height": 768},

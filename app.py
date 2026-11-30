@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import sys
 import pandas as pd
 import streamlit as st
 from pathlib import Path
@@ -12,10 +14,27 @@ sitemaps_path = Path(__file__).parent / "sitemaps.json"
 with open(sitemaps_path, "r", encoding="utf-8-sig") as f:
     sitemaps = json.load(f)
 
+is_headless_env = sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+
 with st.sidebar:
     st.header("Crawler Settings")
-    concurrency = st.slider("Parallel Browser Tabs", min_value=1, max_value=6, value=3)
-    headless = st.checkbox("Headless Mode (uncheck if Cloudflare blocks ITViec/TopCV)", value=False)
+    concurrency = st.slider(
+        "Parallel Browser Tabs",
+        min_value=1,
+        max_value=6,
+        value=2 if is_headless_env else 3,
+    )
+    if is_headless_env:
+        headless = st.checkbox(
+            "Headless Mode (required on Streamlit Cloud / headless Linux)",
+            value=True,
+            disabled=True,
+        )
+    else:
+        headless = st.checkbox(
+            "Headless Mode (uncheck if Cloudflare blocks ITViec/TopCV)",
+            value=False,
+        )
 
     st.divider()
     st.header("AI Settings")
@@ -47,19 +66,25 @@ if st.button("Start Crawling", type="primary", disabled=len(selected) == 0):
         logs.append(msg)
         log_box.text_area("Live Logs", "\n".join(logs[-15:]), height=220)
 
+    rows = []
     with st.spinner("Crawling selected job boards..."):
-        rows = asyncio.run(
-            run_selected_sitemaps(
-                selected_entries=selected,
-                concurrency=concurrency,
-                headless=headless,
-                use_ai_fallback=use_ai_fallback,
-                use_ai_normalize=use_ai_normalize,
-                provider=provider,
-                api_key=api_key,
-                log_cb=add_log,
+        try:
+            rows = asyncio.run(
+                run_selected_sitemaps(
+                    selected_entries=selected,
+                    concurrency=concurrency,
+                    headless=headless,
+                    use_ai_fallback=use_ai_fallback,
+                    use_ai_normalize=use_ai_normalize,
+                    provider=provider,
+                    api_key=api_key,
+                    log_cb=add_log,
+                )
             )
-        )
+        except Exception as exc:
+            add_log(f"Fatal error: {exc}")
+            st.error(f"Crawler failed: {exc}")
+            st.stop()
 
     if rows:
         df = pd.DataFrame(rows)
